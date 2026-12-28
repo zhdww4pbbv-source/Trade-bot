@@ -31,6 +31,12 @@ from alpaca.trading.requests import (
     TakeProfitRequest,
 )
 
+# ===================== YOUR ALPACA KEYS =====================
+# Paste your keys between the quotes:
+API_KEY = ""
+SECRET_KEY = ""
+# ============================================================
+
 # ===================== SETTINGS (safe to change) =====================
 SYMBOL = "QQQ"            # what the strategy watches and trades long
 INVERSE_SYMBOL = "PSQ"    # bought instead of shorting QQQ
@@ -54,8 +60,10 @@ def log(msg):
 
 
 def clients():
-    key = os.environ["ALPACA_API_KEY"]
-    secret = os.environ["ALPACA_SECRET_KEY"]
+    key = os.getenv("ALPACA_API_KEY") or API_KEY
+    secret = os.getenv("ALPACA_SECRET_KEY") or SECRET_KEY
+    if not key or not secret:
+        sys.exit("Missing Alpaca keys: paste them at the top of bot.py")
     return (
         TradingClient(key, secret, paper=PAPER),
         StockHistoricalDataClient(key, secret),
@@ -234,6 +242,142 @@ def run_close():
         log("No open positions.")
     trading.close_all_positions(cancel_orders=True)
     log(f"Closed {len(positions)} position(s) and cancelled open orders.")
+    time.sleep(30)
+    try:
+        update_journal(trading)
+    except Exception as e:  # never let the journal break the bot
+        log(f"Could not update the journal: {e}")
+
+
+# ===================== TRADE JOURNAL (README.md) =====================
+JOURNAL_CSV = "trades.csv"
+JOURNAL_MD = "README.md"
+CSV_HEADER = "date,direction,symbol,qty,entry,exit,pnl"
+
+
+def todays_fills(trading):
+    today = datetime.now(NY).replace(hour=0, minute=0, second=0, microsecond=0)
+    orders = trading.get_orders(
+        GetOrdersRequest(status=QueryOrderStatus.CLOSED, after=today, limit=200, nested=True)
+    )
+    seen, fills = set(), []
+    stack = list(orders)
+    while stack:
+        o = stack.pop()
+        stack.extend(getattr(o, "legs", None) or [])
+        if o.id in seen:
+            continue
+        seen.add(o.id)
+        qty = float(o.filled_qty or 0)
+        if qty > 0 and o.filled_avg_price:
+            side = "buy" if "buy" in str(o.side).lower() else "sell"
+            fills.append((o.filled_at, o.symbol, side, qty, float(o.filled_avg_price)))
+    fills.sort(key=lambda f: f[0])
+    return fills
+
+
+def summarize_day(fills):
+    if not fills:
+        return None
+    symbol = fills[0][1]
+    first_side = fills[0][2]
+    buys = [f for f in fills if f[1] == symbol and f[2] == "buy"]
+    sells = [f for f in fills if f[1] == symbol and f[2] == "sell"]
+    if not buys or not sells:
+        return None
+    qty = min(sum(f[3] for f in buys), sum(f[3] for f in sells))
+    buy_px = sum(f[3] * f[4] for f in buys) / sum(f[3] for f in buys)
+    sell_px = sum(f[3] * f[4] for f in sells) / sum(f[3] for f in sells)
+    pnl = (sell_px - buy_px) * qty
+    if symbol == INVERSE_SYMBOL:
+        direction, entry, exit_ = "short", buy_px, sell_px
+    elif first_side == "sell":
+        direction, entry, exit_ = "short", sell_px, buy_px
+    else:
+        direction, entry, exit_ = "long", buy_px, sell_px
+    return direction, symbol, qty, entry, exit_, pnl
+
+
+def load_rows():
+    if not os.path.exists(JOURNAL_CSV):
+        return []
+    with open(JOURNAL_CSV, encoding="utf-8") as f:
+        lines = [l.strip() for l in f if l.strip()]
+    return [l.split(",") for l in lines[1:]]
+
+
+def update_journal(trading):
+    today = datetime.now(NY).strftime("%Y-%m-%d")
+    rows = load_rows()
+    if any(r[0] == today for r in rows):
+        log("Journal already has today. Skipping.")
+        return
+    day = summarize_day(todays_fills(trading))
+    if day:
+        direction, symbol, qty, entry, exit_, pnl = day
+        rows.append([today, direction, symbol, f"{qty:g}", f"{entry:.2f}", f"{exit_:.2f}", f"{pnl:.2f}"])
+    else:
+        rows.append([today, "none", "", "", "", "", "0"])
+    with open(JOURNAL_CSV, "w", encoding="utf-8") as f:
+        f.write(CSV_HEADER + "\n" + "\n".join(",".join(r) for r in rows) + "\n")
+    write_readme(rows, trading)
+    log("Journal updated.")
+
+
+def money(x):
+    return f"{'+' if x >= 0 else '-'}${abs(x):,.2f}"
+
+
+def write_readme(rows, trading):
+    trades = [r for r in rows if r[1] != "none"]
+    pnls = [float(r[6]) for r in trades]
+    wins = sum(1 for p in pnls if p > 0)
+    total = sum(pnls)
+    win_rate = (wins / len(trades) * 100) if trades else 0
+    try:
+        equity = float(trading.get_account().equity)
+        equity_line = f"| 💼 שווי החשבון הווירטואלי | ${equity:,.2f} |"
+    except Exception:
+        equity_line = ""
+    names = {"long": "🟢 לונג", "short": "🔴 שורט", "none": "⚪ אין עסקה"}
+    out = [
+        "# 🤖 יומן הבוט",
+        "",
+        f"_עודכן לאחרונה: {datetime.now(NY):%Y-%m-%d}_ · כסף וירטואלי בלבד",
+        "",
+        "## 📊 סיכום",
+        "",
+        "| | |",
+        "|---|---|",
+        f"| 💰 רווח/הפסד כולל | **{money(total)}** |",
+        f"| 🔢 מספר עסקאות | {len(trades)} |",
+        f"| ✅ עסקאות ברווח | {wins} |",
+        f"| ❌ עסקאות בהפסד | {len(trades) - wins} |",
+        f"| 🎯 אחוז הצלחה | {win_rate:.0f}% |",
+        f"| 📅 ימי מסחר | {len(rows)} |",
+    ]
+    if equity_line:
+        out.append(equity_line)
+    out += [
+        "",
+        "## 📋 כל העסקאות (החדשות למעלה)",
+        "",
+        "| תאריך | כיוון | נכס | כמות | כניסה | יציאה | רווח/הפסד |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for r in reversed(rows):
+        date, direction, symbol, qty, entry, exit_, pnl = r
+        if direction == "none":
+            out.append(f"| {date} | {names['none']} | | | | | — |")
+            continue
+        p = float(pnl)
+        icon = "✅" if p > 0 else "❌"
+        out.append(
+            f"| {date} | {names.get(direction, direction)} | {symbol} | {qty} | "
+            f"${entry} | ${exit_} | {icon} {money(p)} |"
+        )
+    with open(JOURNAL_MD, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
 
 
 if __name__ == "__main__":
