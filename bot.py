@@ -94,10 +94,8 @@ def latest_price(data, symbol):
     return float(data.get_stock_latest_trade(req)[symbol].price)
 
 
-def already_traded_today(trading, market_open):
-    orders = trading.get_orders(
-        GetOrdersRequest(status=QueryOrderStatus.ALL, after=market_open - timedelta(hours=1))
-    )
+def already_traded_today(trading, since):
+    orders = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.ALL, after=since))
     return len(orders) > 0 or len(trading.get_all_positions()) > 0
 
 
@@ -184,10 +182,16 @@ def run_trade():
     if now_ny > range_end + timedelta(minutes=10):
         log("Started too late (GitHub delay). Skipping today to avoid stale signals.")
         return
+    since = market_open - timedelta(hours=1)
+    if trading.get_all_positions():
+        sleep_until(market_open + timedelta(minutes=1))
+        close_leftovers(trading)
+        since = datetime.now(timezone.utc)
+
     log(f"Waiting for opening range: {market_open:%H:%M}-{range_end:%H:%M} NY")
     sleep_until(range_end + timedelta(seconds=20))
 
-    if already_traded_today(trading, market_open):
+    if already_traded_today(trading, since):
         log("Already traded today (or holding a position). Stopping.")
         return
 
@@ -233,7 +237,7 @@ def run_close():
         return
     close_at = clock.next_close
     minutes_left = (close_at - datetime.now(timezone.utc)).total_seconds() / 60
-    if minutes_left > 40:
+    if minutes_left > 150:
         log(f"{minutes_left:.0f} minutes to the close. Not time yet.")
         return
     sleep_until(close_at - timedelta(minutes=10))
@@ -246,6 +250,41 @@ def run_close():
     try:
         update_journal(trading)
     except Exception as e:  # never let the journal break the bot
+        log(f"Could not update the journal: {e}")
+
+
+def previous_weekday():
+    d = datetime.now(NY).date() - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
+
+def close_leftovers(trading):
+    positions = trading.get_all_positions()
+    if not positions:
+        return
+    log(f"Found {len(positions)} position(s) left from a previous day. Closing them now.")
+    rows = load_rows()
+    day = previous_weekday()
+    for p in positions:
+        qty = abs(float(p.qty))
+        entry = float(p.avg_entry_price)
+        exit_ = float(p.current_price)
+        pnl = float(p.unrealized_pl)
+        side = "long" if float(p.qty) > 0 else "short"
+        if p.symbol == INVERSE_SYMBOL:
+            side = "short"
+        log(f"  {p.symbol} x{qty:g}: entry {entry:.2f}, now {exit_:.2f}, P/L {pnl:.2f}")
+        if not any(r[0] == day for r in rows):
+            rows.append([day, side, p.symbol, f"{qty:g}", f"{entry:.2f}", f"{exit_:.2f}", f"{pnl:.2f}"])
+    trading.close_all_positions(cancel_orders=True)
+    try:
+        rows.sort(key=lambda r: r[0])
+        with open(JOURNAL_CSV, "w", encoding="utf-8") as f:
+            f.write(CSV_HEADER + "\n" + "\n".join(",".join(r) for r in rows) + "\n")
+        write_readme(rows, trading)
+    except Exception as e:
         log(f"Could not update the journal: {e}")
 
 
@@ -277,6 +316,9 @@ def todays_fills(trading):
 
 
 def summarize_day(fills):
+    if SHORT_MODE == "inverse":
+        while fills and fills[0][2] == "sell":
+            fills = fills[1:]
     if not fills:
         return None
     symbol = fills[0][1]
